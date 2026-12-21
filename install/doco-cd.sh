@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  🚀 doco-cd – One-Click-Installer (Proxmox VE)
-#  https://github.com/HatchetMan111/DocoCD-Proxmox
+#  https://github.com/HatchetMan111/DockerComposeDeploymentServer
 #
 #  Erstellt einen unprivilegierten LXC-Container und installiert darin
 #  doco-cd (https://github.com/kimdre/doco-cd): den leichten deklarativen
@@ -24,7 +24,7 @@
 #  Swagger-UI (/docs/) und MCP-Server (/mcp) sind aktiviert.
 #
 #  Installation (auf dem Proxmox-Host als root):
-#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)"
+#    bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
 #    ... " --id 210 --memory 2048 --port 8080 --repo-url https://github.com/USER/INFRA.git
@@ -37,7 +37,7 @@
 set -Eeuo pipefail
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.1"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
+INSTALLER_VERSION="1.0.2"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
 APP_NAME="doco-cd"
 UPSTREAM_OWNER="kimdre"
 UPSTREAM_REPO="doco-cd"
@@ -79,7 +79,7 @@ LOG_FILE="/tmp/${APP_NAME}-installer-$(date +%Y%m%d-%H%M%S).log"
 # Der fertige Einzeiler für Hinweise/Fehlerausgaben – exakt kopierbar (Optionen
 # hinter dem schließenden Anführungszeichen; der Installer erkennt sie via $0-Fallback)
 # shellcheck disable=SC2016  # Absicht: Literal, das zum Ausgeben gedacht ist
-ONE_LINER='bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)"'
+ONE_LINER='bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)"'
 
 # ── Farben & Logging ───────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -306,7 +306,8 @@ select_storage() {
             printf "%s %s %.1f %.1f\n", $1, $2, total / div, avail / div
         }')
 
-    local thin_pick="" thin_pick_avail="" other_pick="" other_pick_avail=""
+    local thin_pick="" thin_pick_avail="" thin_loose="" thin_loose_avail=""
+    local other_pick="" other_pick_avail=""
     local row name type total_gb avail_gb reserve_gb fits
     for row in "${rows[@]}"; do
         read -r name type total_gb avail_gb <<< "$row"
@@ -315,11 +316,24 @@ select_storage() {
                 reserve_gb=$(LC_ALL=C awk -v t="$total_gb" 'BEGIN { r = t + 0; r = r * 0.25; if (r < 5) r = 5; printf "%.1f", r }')
                 fits=$(LC_ALL=C awk -v a="$avail_gb" -v d="$CT_ROOTFS" -v r="$reserve_gb" \
                     'BEGIN { a += 0; d += 0; r += 0; print (a - d >= r) ? "1" : "0" }')
-                ((fits)) && [[ -z "$thin_pick" ]] && { thin_pick="$name"; thin_pick_avail="$avail_gb"; }
+                if ((fits)); then
+                    [[ -z "$thin_pick" ]] && { thin_pick="$name"; thin_pick_avail="$avail_gb"; }
+                else
+                    # Relaxte Mindest-Reserve (Fallback, wenn weder Thin-Pool mit
+                    # voller 25-%-Reserve noch dir/lvm genug Platz hat): nach der
+                    # Disk müssen mind. 5 GB im Pool frei bleiben.
+                    fits=$(LC_ALL=C awk -v a="$avail_gb" -v d="$CT_ROOTFS" \
+                        'BEGIN { a += 0; d += 0; print (a - d >= 5) ? "1" : "0" }')
+                    if ((fits)); then
+                        [[ -z "$thin_loose" ]] && { thin_loose="$name"; thin_loose_avail="$avail_gb"; }
+                    fi
+                fi
                 ;;
             dir|lvm)
                 fits=$(LC_ALL=C awk -v a="$avail_gb" -v d="$CT_ROOTFS" 'BEGIN { a += 0; d += 0; print (a >= d) ? "1" : "0" }')
-                ((fits)) && [[ -z "$other_pick" ]] && { other_pick="$name"; other_pick_avail="$avail_gb"; }
+                if ((fits)); then
+                    [[ -z "$other_pick" ]] && { other_pick="$name"; other_pick_avail="$avail_gb"; }
+                fi
                 ;;
         esac
     done
@@ -331,6 +345,10 @@ select_storage() {
         CT_STORAGE="$other_pick"
         info "Storage automatisch gewählt: ${CT_STORAGE} (${other_pick_avail} GB frei)"
         info "Hinweis: Thin-Pool hatte nicht genug Platz/Reserve – daher ${CT_STORAGE}."
+    elif [[ -n "$thin_loose" ]]; then
+        CT_STORAGE="$thin_loose"
+        warn "Storage automatisch gewählt: ${CT_STORAGE} (Thin-Pool, ${thin_loose_avail} GB frei)"
+        warn "Hinweis: 25-%-Reserve des Thin-Pools nicht erfüllt – nach der Disk bleiben mind. 5 GB frei. Bitte Platz beobachten/aufräumen."
     else
         err "Kein Storage hat genug freien Platz für ${CT_ROOTFS} GB (Thin-Pool zusätzlich mit 25 %/min. 5 GB Reserve)."
         info "pvesm status prüfen, aufräumen, kleinere Disk wählen oder --storage explizit setzen."
@@ -423,12 +441,15 @@ parse_args() {
     # Argument nach dem Script-String mit $0, nicht $1 – die Option würde
     # still geschluckt. Fallback: startet $0 mit "-", ist es eine Option.
     local args=("$@")
-    if [[ "$0" == -* ]]; then
+    # `bash -c "$(wget …)" -- --update`: $0 ist hier "--" (kein Flag!) – die
+    # Optionen stehen bereits in $@. Ohne Trenner belegt "--update" $0 → $0-Fallback.
+    if [[ "$0" == -* && "$0" != "--" ]]; then
         args=("$0" "$@")
     fi
     local i=0
     while [[ $i -lt ${#args[@]} ]]; do
         case "${args[$i]}" in
+            --)                i=$((i+1)) ;;   # expliziter Options-Trenner (bash -c … -- --update)
             --id)              CT_ID="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --hostname)        CT_HOSTNAME="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --storage)         CT_STORAGE="${args[$((i+1))]:-}"; i=$((i+2)) ;;
@@ -512,7 +533,7 @@ print_help() {
     cat <<'EOF'
 🚀 doco-cd – Proxmox-Installer (GitOps Continuous Deployment für Docker Compose, kimdre/doco-cd)
 
-Installation:   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)"
+Installation:   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)"
 
 Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --id 210):
   --id ID            Container-ID (Default: nächste freie ab 200, CT- und VM-IDs beachtet)

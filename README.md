@@ -12,7 +12,7 @@ Swagger-UI, Prometheus-Metriken, SOPS-/Secret-Providern, Sync-Windows und Notifi
 ## Installation (Einzeiler, auf dem Proxmox-Host als root)
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)"
 ```
 
 Das Script:
@@ -24,9 +24,10 @@ Das Script:
   aktiv verifiziert (`pct create --start` meldet einen gescheiterten Spawn nicht
   über den Exit-Code).
 - wählt den Storage automatisch: **Thin-Pool zuerst, aber nur mit Reserve**
-  (mind. 25 % bzw. 5 GB bleiben frei), sonst `dir`/`lvm` mit genug freiem Platz;
-  reicht nirgends genug, bricht es **vor** `pct create` ab (`--storage`/`--rootfs`
-  überschreiben das).
+  (mind. 25 % bzw. 5 GB bleiben frei), sonst `dir`/`lvm` mit genug freiem Platz.
+  Ist beides knapp (z. B. voller Host), greift der Fallback auf einen Thin-Pool,
+  solange nach der Disk mind. 5 GB frei bleiben (mit Warnung); reicht nirgends
+  genug, bricht es **vor** `pct create` ab (`--storage`/`--rootfs` überschreiben).
 - installiert **Docker CE + Compose v2** im CT und startet doco-cd als eigenen,
   gehärteten Compose-Stack in `/opt/doco-cd` (offizielles distroless-Image
   `ghcr.io/kimdre/doco-cd:<pin>`, **kein `:latest`** – Image-Pin = neueste
@@ -97,7 +98,7 @@ Am Ende bekommst du (und im Summary auch die secrets):
 
 ```bash
 GIT_ACCESS_TOKEN=ghp_xxx \
-  bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)" \
+  bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)" \
   -- --repo-url https://github.com/USER/PRIVAT.git
 ```
 
@@ -128,7 +129,7 @@ Hosts der Token gehen darf (z. B. `- domains: [github.com, gitlab.example.com]`)
 2. **Polling aktivieren** (intervallbasiert, kein Inbound nötig):
 
    ```bash
-   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DocoCD-Proxmox/main/install/doco-cd.sh)" \
+   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)" \
      -- --update --repo-url https://github.com/USER/REPO.git
    ```
 

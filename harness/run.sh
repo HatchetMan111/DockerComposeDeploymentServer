@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  🚀 DocoCD-Proxmox – Mock-Harness
+#  🚀 DockerComposeDeploymentServer – Mock-Harness
 #  Testet install/doco-cd.sh End-to-End gegen gemockte Proxmox-/Docker-Umgebung:
 #   - `unshare -rm` mappt den Harness-User auf root (EUID-Prüfung des Scripts)
 #   - pct/pveam/pvesm/qm/curl/apt/docker/systemctl/ip/hostname/getent als Mocks (Fakebin)
@@ -609,6 +609,12 @@ run_installer_bash_c() { # ECHTES bash -c-Muster: Option wird als $0 geliefert
         bash -c "$(cat "$SCRIPT")" "--status" > "$CUR_DIR/out.log" 2>&1 )
     echo $?
 }
+run_installer_bash_c_dashdash() { # `bash -c "$script" -- --status`: $0 ist "--", Option in $1
+    ( unshare -rm env -i PATH="$HOSTBIN:/usr/sbin:/usr/bin:/sbin:/bin" \
+        HARNESS_STATE="$HS" HOME=/root TERM=dumb LANG=C.UTF-8 \
+        bash -c "$(cat "$SCRIPT")" "--" "--status" > "$CUR_DIR/out.log" 2>&1 )
+    echo $?
+}
 seed_ct() { # laufender CT mit installiertem Stack
     reset_state
     echo "200 running doco-cd" > "$HS/ct_list"
@@ -645,7 +651,7 @@ DATA_DIR="$MK/opt/doco-cd/data"
 UNIT_PATH="$MK/etc/systemd/system/doco-cd.service"
 
 echo "════════════════════════════════════════════════════════════"
-echo " 🚀 DocoCD-Proxmox Harness – $(date +%H:%M:%S)"
+echo " 🚀 DockerComposeDeploymentServer Harness – $(date +%H:%M:%S)"
 echo "════════════════════════════════════════════════════════════"
 
 # ════════════════ A. Argumente & Grundlagen ════════════════
@@ -712,6 +718,12 @@ assert_out "Ungültiger Wert für --rootfs"
 t "bash -c-Muster: Option landet in \$0 (--status)"
 reset_state
 ec=$(run_installer_bash_c); assert_exit 0 "$ec"
+assert_out "Status doco-cd"
+assert_out "Kein Container mit Hostname 'doco-cd' gefunden"
+
+t "bash -c mit -- Trenner: Option landet in \$1 (--status)"
+reset_state
+ec=$(run_installer_bash_c_dashdash); assert_exit 0 "$ec"
 assert_out "Status doco-cd"
 assert_out "Kein Container mit Hostname 'doco-cd' gefunden"
 
@@ -860,6 +872,17 @@ echo "192.168.178.77" > "$HS/ct_ip"
 ec=$(run_installer --ip 192.168.178.77/24 --gateway 192.168.178.1); assert_exit 0 "$ec"
 assert_fcontains "$HS/ct_200.create" "ip=192.168.178.77/24,gateway=192.168.178.1"
 assert_out "http://192.168.178.77:8080"
+
+t "Install: voller Host (local zu klein, Thin-Reserve knapp) → Thin-Fallback mit mind. 5 GB + Warnung"
+reset_state
+cat > "$HS/pvesm_rows" <<'ROWS'
+local             dir     active        71126168        64112248         3355168   90.14%
+local-lvm     lvmthin     active       165195776       124755850        40439925   75.52%
+ROWS
+ec=$(run_installer); assert_exit 0 "$ec"
+assert_out "Storage automatisch gewählt: local-lvm (Thin-Pool, 38.6 GB frei)"
+assert_out "25-%-Reserve des Thin-Pools nicht erfüllt"
+assert_fcontains "$HS/ct_200.create" "rootfs local-lvm:6"
 
 t "Install: Thin-Pool mit genug Platz+Reserve → wird bevorzugt"
 reset_state
