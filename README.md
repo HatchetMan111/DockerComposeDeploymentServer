@@ -30,7 +30,10 @@ Das Script:
 - installiert **Docker CE + Compose v2** im CT und startet doco-cd als eigenen,
   gehärteten Compose-Stack in `/opt/doco-cd` (offizielles distroless-Image
   `ghcr.io/kimdre/doco-cd:<pin>`, **kein `:latest`** – Image-Pin = neueste
-  GitHub-Release, Fallback `0.144.0`). Kein Build im CT.
+  GitHub-Release, für die auch ein **ghcr-Image-Manifest existiert**
+  (Verfügbarkeitsprüfung; Live-Fund: Release `v0.144.0` war veröffentlicht,
+  Image `0.144.0` fehlte noch → nimmt automatisch `0.143.0`), Fallback `0.143.0`).
+  Kein Build im CT.
 - generiert `.env` (chmod 600) mit **`API_KEY`** (64 Hex, Rolle `full` für REST-API
   und MCP; Header `x-api-key`) und **`WEBHOOK_SECRET`** (64 Hex, Webhook-Signatur);
   idempotent – bestehende Secrets bleiben bei `--update` erhalten.
@@ -85,7 +88,8 @@ Am Ende bekommst du (und im Summary auch die secrets):
 | `--repo-url URL` | – | Deployment-Repo für Polling (`https://`, `ssh://`, `git@host:repo.git`) |
 | `--repo-branch REF` | `main` | Branch/Tag fürs Polling |
 | `--poll-interval S` | `180` | Poll-Intervall in Sekunden (min. 10) |
-| `--version V` | neueste GitHub-Release | Image-Pin ohne führendes `v` |
+| `--version V` | neueste Release mit ghcr-Image | Image-Pin ohne führendes `v` |
+| `--non-interactive` | – | keine Rückfragen (Skript läuft ohnehin ohne Prompts) |
 | `--force` / `--yes` | – | CT neu aufsetzen / Rückfragen überspringen |
 | `--update` / `--uninstall` / `--status` / `--debug` | – | Verwaltungsmodi |
 
@@ -147,12 +151,14 @@ Hosts der Token gehen darf (z. B. `- domains: [github.com, gitlab.example.com]`)
 ... " --debug       # voller bash -x-Trace
 ```
 
-- `--update` zieht den **neuesten GitHub-Release** als neues Image (oder `--version V`),
-  lädt neu, recreatet den Stack und verifiziert alles erneut.
+- `--update` zieht die **neueste Release-Version mit verfügbarem ghcr-Image**
+  (oder `--version V`), lädt neu, recreatet den Stack und verifiziert alles erneut.
+  Ist die Release-/Image-Abfrage nicht erreichbar, bleibt der bisherige Pin erhalten –
+  kein stilles Downgrade; eine Neuinstallation nutzt dann den gepinnten Fallback `0.143.0`.
 - `--update --repo-url …` **ersetzt** `poll-config.yaml`; ohne `--repo-url` bleibt die
   bestehende Datei (auch manuell mit mehreren Repos) unangetastet.
-- Bei GitHub-API-Ausfall behält `--update` den bisherigen Pin (kein stilles Downgrade);
-  eine Neuinstallation nutzt den gepinnten Fallback `0.144.0`.
+- Bei GitHub-API-/ghcr-Ausfall behält `--update` den bisherigen Pin (kein stilles
+  Downgrade).
 
 ## Architektur im LXC
 

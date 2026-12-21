@@ -37,12 +37,14 @@
 set -Eeuo pipefail
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.0"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
+INSTALLER_VERSION="1.0.1"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
 APP_NAME="doco-cd"
 UPSTREAM_OWNER="kimdre"
 UPSTREAM_REPO="doco-cd"
-FALLBACK_VERSION="0.144.0"  # Image-Pin-Fallback, falls GitHub-Release-API nicht erreichbar
-                            # (ghcr-Tag OHNE führendes v: ghcr.io/kimdre/doco-cd:0.144.0)
+FALLBACK_VERSION="0.143.0"  # Image-Pin-Fallback, falls GitHub-Release-/ghcr-Abfrage scheitert
+                            # (ghcr-Tag OHNE führendes v: ghcr.io/kimdre/doco-cd:0.143.0;
+                            #  Live-Fund 2026-12-21: Release v0.144.0 existierte, aber das
+                            #  ghcr-Image 0.144.0 noch nicht → Verfügbarkeitsprüfung nötig)
 DOCO_CD_VERSION=""          # leer = neueste Release von GitHub; --version überschreibt
 APP_DIR="/opt/doco-cd"      # Projektverzeichnis im Container
 CT_ID=""                    # leer = automatisch nächste freie ID ab ID_SCAN_START
@@ -362,28 +364,56 @@ select_template() {
     ok "Template: $template (arch ${host_arch})"
 }
 
-# ── Version von der offiziellen Upstream-Quelle (GitHub Releases) ──────────
-# Liefert 0 und setzt DOCO_CD_VERSION bei Erfolg (oder wenn --version gesetzt
-# war). Bei API-Fehlern UND ohne --version: Rückgabe 1, DOCO_CD_VERSION bleibt
-# leer – der Aufrufer entscheidet (Install: Fallback-Pin; Update: alten Pin
-# aus der Compose-Datei behalten statt still downzugraden).
+# ── Version von der offiziellen Upstream-Quelle (GitHub Releases + ghcr) ────
+# Live-Fund 2026-12-21: Release v0.144.0 war auf GitHub veröffentlicht, aber
+# das ghcr-Image 0.144.0 existierte noch nicht (docker pull → 404). Deshalb
+# prüft der Installer vor der Wahl, ob das Image-Manifest auf ghcr.io wirklich
+# abrufbar ist (anonymes Pull-Token + Manifest-GET), und nimmt das neueste
+# Release MIT verfügbarem Image. Liefert 0 und setzt DOCO_CD_VERSION bei
+# Erfolg (oder wenn --version gesetzt war). Bei API-/Image-Fehlern UND ohne
+# --version: Rückgabe 1, DOCO_CD_VERSION bleibt leer – der Aufrufer
+# entscheidet (Install: Fallback-Pin; Update: alten Pin aus der Compose-Datei
+# behalten statt still downzugraden).
+ghcr_tag_exists() {
+    local tag="$1" token code
+    token=$(curl -fsSL --max-time 10 \
+        "https://ghcr.io/token?scope=repository:kimdre/doco-cd:pull" 2>/dev/null \
+        | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)
+    [[ -n "$token" ]] || return 1
+    code=$(curl -s -o /dev/null --max-time 10 -w '%{http_code}' \
+        -H "Authorization: Bearer ${token}" \
+        -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+        "https://ghcr.io/v2/kimdre/doco-cd/manifests/${tag}" || true)
+    [[ "$code" == "200" ]]
+}
+
 resolve_version() {
-    local v="${DOCO_CD_VERSION:-}" tag=""
+    local v="${DOCO_CD_VERSION:-}" tag="" tags=""
     if [[ -n "$v" ]]; then
         v="${v#v}"
         DOCO_CD_VERSION="$v"
         ok "doco-cd-Version (fest vorgegeben): ${v}"
         return 0
     fi
-    tag=$(curl -fsSL --max-time 15 \
-        "https://api.github.com/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases/latest" 2>/dev/null \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1 || true)
-    tag="${tag#v}"
-    if [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-        DOCO_CD_VERSION="$tag"
-        ok "Neueste doco-cd-Version (GitHub-Release): ${tag}"
-        return 0
+    tags=$(curl -fsSL --max-time 20 \
+        "https://api.github.com/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases?per_page=10" 2>/dev/null \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+    if [[ -z "$tags" ]]; then
+        tags=$(curl -fsSL --max-time 15 \
+            "https://api.github.com/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
     fi
+    while IFS= read -r tag; do
+        [[ -n "$tag" ]] || continue
+        tag="${tag#v}"
+        [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue   # Pre-Releases überspringen
+        if ghcr_tag_exists "$tag"; then
+            DOCO_CD_VERSION="$tag"
+            ok "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): ${tag}"
+            return 0
+        fi
+        warn "Release ${tag} hat (noch) kein ghcr-Image – prüfe ältere Version ..."
+    done <<< "$tags"
     return 1
 }
 
@@ -417,6 +447,7 @@ parse_args() {
             --repo-branch)     REPO_BRANCH="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --poll-interval)   POLL_INTERVAL="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --version)         DOCO_CD_VERSION="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+            --non-interactive) i=$((i+1)) ;;   # Skript ist ohnehin non-interaktiv (nur --uninstall fragt)
             --force)           FORCE_RECREATE=true; i=$((i+1)) ;;
             --yes|-y)          ASSUME_YES=true; i=$((i+1)) ;;
             --update)          UPDATE=true; i=$((i+1)) ;;
@@ -503,8 +534,9 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
                      Schreibt /opt/doco-cd/poll-config.yaml (Override bei --update).
   --repo-branch REF  Branch/Tag fürs Polling (Default: main)
   --poll-interval S  Poll-Intervall in Sekunden (Default: 180, min. 10)
-  --version V        Image-Pin überschreiben (Default: neueste GitHub-Release,
-                     Fallback 0.144.0; ghcr-Tag ohne führendes v, z. B. 0.144.0)
+  --version V        Image-Pin überschreiben (Default: neueste GitHub-Release MIT
+                     verfügbarem ghcr-Image, Fallback 0.143.0; Tag ohne führendes v)
+  --non-interactive  Keine Rückfragen (Skript läuft ohnehin ohne Prompts; nur --uninstall fragt)
   --force            Vorhandenen Container mit gleichem Hostname löschen und neu anlegen
   --yes / -y         Rückfragen überspringen
   --update           doco-cd im bestehenden Container aktualisieren (.env/Daten/Polling bleiben)
@@ -1070,7 +1102,7 @@ do_install() {
 
     if ! resolve_version; then
         DOCO_CD_VERSION="$FALLBACK_VERSION"
-        warn "GitHub-Release-Abfrage fehlgeschlagen – nutze gepinnten Fallback ${FALLBACK_VERSION}"
+        warn "Release-/Image-Abfrage fehlgeschlagen – nutze gepinnten Fallback ${FALLBACK_VERSION}"
     fi
     info "Ziel-Image: ghcr.io/kimdre/doco-cd:${DOCO_CD_VERSION}"
 
@@ -1100,10 +1132,10 @@ do_update() {
         current=$(pct exec "$ct_id" -- sed -n 's|^[[:space:]]*image: ghcr.io/kimdre/doco-cd:||p' "$APP_DIR/docker-compose.yaml" 2>/dev/null | head -1 | tr -d ' \r\n' || true)
         if [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             DOCO_CD_VERSION="$current"
-            warn "GitHub-Release-Abfrage fehlgeschlagen – behalte bisherigen Image-Pin ${current}"
+            warn "Release-/Image-Abfrage fehlgeschlagen – behalte bisherigen Image-Pin ${current}"
         else
             DOCO_CD_VERSION="$FALLBACK_VERSION"
-            warn "GitHub-Release-Abfrage fehlgeschlagen – nutze gepinnten Fallback ${FALLBACK_VERSION}"
+            warn "Release-/Image-Abfrage fehlgeschlagen – nutze gepinnten Fallback ${FALLBACK_VERSION}"
         fi
     fi
     info "Ziel-Image: ghcr.io/kimdre/doco-cd:${DOCO_CD_VERSION}"

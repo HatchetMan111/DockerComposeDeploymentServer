@@ -22,7 +22,7 @@ INNERBIN="$MK/bin-inner"             # Mocks für pct-exec (im CT)
 CASES="$MK/cases"; mkdir -p "$HS" "$HOSTBIN" "$INNERBIN" "$CASES" \
     "$MK/etc" "$MK/opt" "$MK/root" "$MK/var/log" "$MK/tmp"
 CT_IP="10.120.5.42"
-VER="0.144.0"
+VER="0.143.0"
 TMPL="debian-13-standard_13.6-1_amd64.tar.zst"
 TMPL_ARM="debian-13-standard_13.6-1_arm64.tar.zst"
 
@@ -350,6 +350,31 @@ case "$url" in
         [[ -f "$HS/gh_release_tag" ]] && tag=$(cat "$HS/gh_release_tag")
         printf '{"tag_name":"%s"}\n' "$tag"
         exit 0 ;;
+    https://api.github.com/repos/kimdre/doco-cd/releases*)
+        if [[ -f "$HS/gh_api_fail" ]]; then exit 22; fi
+        tag="v0.144.0"; prev="v0.143.0"
+        [[ -f "$HS/gh_release_tag" ]] && tag=$(cat "$HS/gh_release_tag")
+        [[ -f "$HS/gh_release_prev" ]] && prev=$(cat "$HS/gh_release_prev")
+        printf '[\n  {"tag_name":"%s"},\n  {"tag_name":"%s"},\n  {"tag_name":"v0.142.0"}\n]\n' "$tag" "$prev"
+        exit 0 ;;
+    https://ghcr.io/token?scope=repository:kimdre/doco-cd:pull)
+        if [[ -f "$HS/ghcr_token_fail" ]]; then exit 22; fi
+        printf '{"token":"mocktoken"}\n'
+        exit 0 ;;
+    https://ghcr.io/v2/kimdre/doco-cd/manifests/*)
+        mtag="${url##*/}"
+        code="404"
+        if [[ -f "$HS/ghcr_no_images" ]]; then
+            code="404"
+        elif [[ -f "$HS/ghcr_all_ok" ]]; then
+            code="200"
+        elif [[ "$mtag" == "0.144.0" ]]; then
+            if [[ -f "$HS/ghcr_has_0144" ]]; then code="200"; fi
+        elif [[ "$mtag" == "0.143.0" || "$mtag" == "0.142.0" ]]; then
+            code="200"
+        fi
+        echo "$code"
+        exit 0 ;;
     https://get.docker.com)
         # get.docker.com-Stub: "installiert" docker + compose-plugin (Mock)
         [[ -n "$outfile" ]] || { echo "curl mock: get.docker.com ohne -o" >&2; exit 1; }
@@ -600,7 +625,7 @@ name: doco-cd
 services:
   doco-cd:
     container_name: doco-cd
-    image: ghcr.io/kimdre/doco-cd:0.143.0
+    image: ghcr.io/kimdre/doco-cd:0.142.0
     restart: unless-stopped
 COMPOSESEED
     cat > "$MK/opt/doco-cd/.env" <<ENVSEED
@@ -701,8 +726,9 @@ assert_out "Template: $TMPL (arch amd64)"
 assert_out "Nächste freie CT-ID: 200"
 assert_out "Container-IP: $CT_IP"
 assert_out "DNS im Container funktioniert (3x bestätigt)"
-assert_out "Neueste doco-cd-Version (GitHub-Release): 0.144.0"
-assert_out "Ziel-Image: ghcr.io/kimdre/doco-cd:0.144.0"
+assert_out "Release 0.144.0 hat (noch) kein ghcr-Image – prüfe ältere Version ..."
+assert_out "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): 0.143.0"
+assert_out "Ziel-Image: ghcr.io/kimdre/doco-cd:0.143.0"
 assert_out "Service doco-cd läuft (systemctl is-active)"
 assert_out "Compose-Service läuft (doco-cd)"
 assert_out "Health antwortet (HTTP 200 auf Port 8080 /v1/health)"
@@ -779,6 +805,14 @@ assert_fcontains "$UNIT_PATH" "WantedBy=multi-user.target"
 assert_fcontains "$HS/enabled_units" "doco-cd"
 assert_file "$MK/root/setup-inner.sh"
 assert_file "$MK/var/log/doco-cd-setup.log"
+
+t "Install: ghcr hat Release-Image 0.144.0 → wählt 0.144.0 ohne Warnung"
+reset_state
+touch "$HS/ghcr_has_0144"
+ec=$(run_installer); assert_exit 0 "$ec"
+assert_out "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): 0.144.0"
+assert_no_out "hat (noch) kein ghcr-Image"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.144.0"
 
 t "Install --port 4545 --metrics-port 9200"
 reset_state
@@ -931,12 +965,22 @@ assert_out "Template-Architektur passt nicht zum Host"
 assert_out "Aufräumen: pct destroy 200 --purge"
 assert_out "--force"
 
-t "Install: GitHub-API tot → gepinnter Fallback 0.144.0 + Warnung"
+t "Install: GitHub-API tot → gepinnter Fallback 0.143.0 + Warnung"
 reset_state
 touch "$HS/gh_api_fail"
 ec=$(run_installer); assert_exit 0 "$ec"
-assert_out "GitHub-Release-Abfrage fehlgeschlagen – nutze gepinnten Fallback 0.144.0"
-assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.144.0"
+assert_out "Release-/Image-Abfrage fehlgeschlagen – nutze gepinnten Fallback 0.143.0"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.143.0"
+
+t "Install: kein ghcr-Image verfügbar → Fallback 0.143.0 + Warnung"
+reset_state
+touch "$HS/ghcr_no_images"
+ec=$(run_installer); assert_exit 0 "$ec"
+assert_out "Release 0.144.0 hat (noch) kein ghcr-Image"
+assert_out "Release 0.143.0 hat (noch) kein ghcr-Image"
+assert_out "Release 0.142.0 hat (noch) kein ghcr-Image"
+assert_out "Release-/Image-Abfrage fehlgeschlagen – nutze gepinnten Fallback 0.143.0"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.143.0"
 
 t "Install: DNS tot ohne Fallback-Erfolg → die() mit Diagnose"
 reset_state
@@ -1003,12 +1047,14 @@ assert_out "🚀  doco-cd ist bereit!"
 
 # ════════════════ C. Update ════════════════
 echo "── C. Update"
-t "--update: Secrets bleiben, Image-Pin wird auf neuestes Release gezogen"
+t "--update: Secrets bleiben, Image-Pin wird auf neuestes verfügbares Release gezogen"
 seed_ct
 ec=$(run_installer --update); assert_exit 0 "$ec"
 assert_docker 1 "pull"
 assert_docker 1 "up"
-assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.144.0"
+assert_out "Release 0.144.0 hat (noch) kein ghcr-Image – prüfe ältere Version ..."
+assert_out "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): 0.143.0"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.143.0"
 assert_fcontains "$ENV_PATH" "API_KEY=11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
 assert_fcontains "$ENV_PATH" "WEBHOOK_SECRET=ffeeddccbbaa00998877665544332211ffeeddccbbaa00998877665544332211"
 assert_fcontains "$ENV_PATH" "GIT_ACCESS_TOKEN=ghp_seedtoken123"
@@ -1025,18 +1071,25 @@ ec=$(run_installer --update); assert_exit 0 "$ec"
 assert_calls 1 "pct start 200"
 assert_out "läuft nicht (Status: stopped) – starte ihn"
 
-t "--update --version 0.142.0 → Compose mit neuem Pin"
+t "--update --version 0.141.0 → Compose mit neuem Pin"
 seed_ct
-ec=$(run_installer --update --version 0.142.0); assert_exit 0 "$ec"
-assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.142.0"
-assert_out "doco-cd-Version (fest vorgegeben): 0.142.0"
+ec=$(run_installer --update --version 0.141.0); assert_exit 0 "$ec"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.141.0"
+assert_out "doco-cd-Version (fest vorgegeben): 0.141.0"
+
+t "--update: ghcr hat 0.144.0 → Update zieht 0.144.0"
+seed_ct
+touch "$HS/ghcr_has_0144"
+ec=$(run_installer --update); assert_exit 0 "$ec"
+assert_no_out "hat (noch) kein ghcr-Image"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.144.0"
 
 t "--update: GitHub-API tot → bisheriger Pin bleibt erhalten"
 seed_ct
 touch "$HS/gh_api_fail"
 ec=$(run_installer --update); assert_exit 0 "$ec"
-assert_out "behalte bisherigen Image-Pin 0.143.0"
-assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.143.0"
+assert_out "behalte bisherigen Image-Pin 0.142.0"
+assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.142.0"
 
 t "--update --repo-url ersetzt poll-config.yaml + Compose-Mount"
 seed_ct
@@ -1099,7 +1152,7 @@ ec=$(run_installer --status); assert_exit 0 "$ec"
 assert_out "Container:  200 (running) – doco-cd"
 assert_out "Service:   doco-cd läuft (systemctl is-active)"
 assert_out "Stack:     doco-cd running"
-assert_out "Image:     ghcr.io/kimdre/doco-cd:0.143.0"
+assert_out "Image:     ghcr.io/kimdre/doco-cd:0.142.0"
 assert_out "API-Key:   gesetzt"
 assert_out "Webhook:   Secret gesetzt"
 assert_out "Health:    http://$CT_IP:8080/v1/health  (HTTP 200)"
