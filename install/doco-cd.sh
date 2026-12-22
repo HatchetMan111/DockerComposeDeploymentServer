@@ -14,9 +14,10 @@
 #  (/opt/doco-cd) mit dem offiziellen distroless-Image (ghcr.io/kimdre/
 #  doco-cd, gepinnte Release-Version statt :latest). Docker-Socket wird in
 #  den doco-cd-Container gemountet – doco-cd verwaltet damit die Container
-#  im selben LXC. HTTP/API/Webhooks/Health auf Port 8080 → Container 80,
-#  Prometheus-Metriken auf Port 9120. Daten liegen persistent in
-#  /opt/doco-cd/data (Bind-Mount →/data).
+#  im selben LXC. nginx lauscht auf Port 8080: / → 302 /docs/ (Swagger-UI),
+#  alles andere wird an doco-cd (nur 127.0.0.1:18080) durchgereicht (API,
+#  Webhooks, Health, MCP). Prometheus-Metriken auf Port 9120. Daten liegen
+#  persistent in /opt/doco-cd/data (Bind-Mount →/data).
 #
 #  Secrets (.env, chmod 600): API_KEY (REST-API + MCP, Header x-api-key),
 #  WEBHOOK_SECRET (Webhook-Signatur), optional GIT_ACCESS_TOKEN für private

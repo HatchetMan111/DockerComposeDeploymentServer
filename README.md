@@ -28,8 +28,11 @@ Das Script:
   Ist beides knapp (z. B. voller Host), greift der Fallback auf einen Thin-Pool,
   solange nach der Disk mind. 5 GB frei bleiben (mit Warnung); reicht nirgends
   genug, bricht es **vor** `pct create` ab (`--storage`/`--rootfs` überschreiben).
-- installiert **Docker CE + Compose v2** im CT und startet doco-cd als eigenen,
-  gehärteten Compose-Stack in `/opt/doco-cd` (offizielles distroless-Image
+- installiert **Docker CE + Compose v2** und **nginx** als Startseiten-/API-Proxy
+  im CT: `http://<IP>:8080/` leitet auf die **Swagger-UI `/docs/`** weiter (doco-cd
+  hat kein Dashboard unter `/`), doco-cd lauscht nur auf `127.0.0.1:18080`.
+  doco-cd läuft als eigener, gehärteter Compose-Stack in `/opt/doco-cd`
+  (offizielles distroless-Image
   `ghcr.io/kimdre/doco-cd:<pin>`, **kein `:latest`** – Image-Pin = neueste
   GitHub-Release, für die auch ein **ghcr-Image-Manifest existiert**
   (Verfügbarkeitsprüfung; Live-Fund: Release `v0.144.0` war veröffentlicht,
@@ -57,8 +60,8 @@ Das Script:
 
 Am Ende bekommst du (und im Summary auch die secrets):
 
-- **HTTP/API:** `http://<LXC-IP>:8080` – Health `/v1/health`, REST `/v1/api/…`
-- **Swagger-UI:** `http://<LXC-IP>:8080/docs/`
+- **Startseite/Web-UI:** `http://<LXC-IP>:8080/` → **302 auf `/docs/`** (Swagger-UI)
+- **Health/API:** `http://<LXC-IP>:8080/v1/health`, REST `/v1/api/…` (mit `x-api-key`)
 - **Webhook:** `http://<LXC-IP>:8080/v1/webhook` (Secret = `WEBHOOK_SECRET` in `.env`)
 - **MCP:** `http://<LXC-IP>:8080/mcp` (Header `x-api-key`)
 - **Metriken:** `http://<LXC-IP>:9120/metrics`
@@ -84,8 +87,8 @@ Am Ende bekommst du (und im Summary auch die secrets):
 | `--bridge BR` | `vmbr0` | Netzwerk-Bridge |
 | `--ip CIDR` / `--gateway GW` | DHCP | statische IP statt DHCP |
 | `--password PW` / `--sshkey PFAD\|URL` | generiert / – | Root-Passwort / SSH-Public-Key |
-| `--port PORT` | `8080` | HTTP/API/Webhook/Swagger (→ Container 80) |
-| `--metrics-port PORT` | `9120` | Prometheus-Metriken (→ Container 9120) |
+| `--port PORT` | `8080` | nginx-Einstieg (Startseite/Redirect `/docs/` + Proxy; 18080 intern reserviert) |
+| `--metrics-port PORT` | `9120` | Prometheus-Metriken (direkt aus dem Container) |
 | `--repo-url URL` | – | Deployment-Repo für Polling (`https://`, `ssh://`, `git@host:repo.git`) |
 | `--repo-branch REF` | `main` | Branch/Tag fürs Polling |
 | `--poll-interval S` | `180` | Poll-Intervall in Sekunden (min. 10) |
@@ -165,13 +168,15 @@ Hosts der Token gehen darf (z. B. `- domains: [github.com, gitlab.example.com]`)
 
 ```
 ┌─ LXC „doco-cd“ (unprivileged, Docker-in-LXC, nesting=1,keyctl=1) ──────────┐
+│  nginx (systemd, Port 8080): / → 302 /docs/, sonst Proxy → 127.0.0.1:18080  │
+│                                                                             │
 │  systemd: doco-cd.service (Type=simple, Restart=always, After=docker)      │
 │    ExecStart: docker compose up --pull=missing  (Prozess = Stack-Supervisor)│
 │                                                                             │
 │  docker compose (name: doco-cd, /opt/doco-cd/docker-compose.yaml):          │
 │   doco-cd  ghcr.io/kimdre/doco-cd:<pin>   (distroless, cap_drop ALL,        │
-│            0.0.0.0:8080→80   API/Webhooks/Health/Swagger/MCP               │
-│            0.0.0.0:9120→9120 Prometheus-Metriken)                           │
+│            127.0.0.1:18080→80  API/Webhooks/Health/Swagger/MCP (nur lokal) │
+│            0.0.0.0:9120→9120   Prometheus-Metriken)                         │
 │            Volumes: /var/run/docker.sock, ./data:/data,                    │
 │                     ./poll-config.yaml:/config/poll-config.yaml:ro (opt.)   │
 │                                                                             │
@@ -203,6 +208,9 @@ von dir deployten Images bestimmen den Platzbedarf. Die CT-Disk lässt sich spä
   vertrauenswürdige Deployment-Repos pollen lassen, die API nicht ins Internet stellen;
   `API_KEY` und `WEBHOOK_SECRET` sind Zugangsdaten (`/opt/doco-cd/.env`, chmod 600).
   Ein Socket-Proxy zur Rechteeingrenzung ist optional in der Upstream-Doku beschrieben.
+- **Kein Dashboard unter `/`:** doco-cd hat keine eigene Web-UI; der nginx davor
+  leitet `/` auf die Swagger-UI `/docs/` um. Webhook (`/v1/webhook`) und MCP (`/mcp`)
+  sind POST-Endpunkte, die REST-API braucht den Header `x-api-key`.
 - **Webhooks** brauchen einen von außen erreichbaren HTTPS-Endpunkt (Reverse-Proxy mit
   TLS); das Webhook-Secret niemals über Klartext transportieren.
 - **LXC statt VM:** unprivilegiert + `nesting=1,keyctl=1` reicht für Docker CE/Compose
