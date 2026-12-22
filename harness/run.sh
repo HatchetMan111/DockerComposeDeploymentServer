@@ -123,12 +123,13 @@ ln -sf "$MK/mock-ip"        "$INNERBIN/ip"
 ln -sf "$MK/mock-hostname"  "$INNERBIN/hostname"
 ln -sf "$MK/mock-getent"    "$INNERBIN/getent"
 
-seed_inner_tools() { # simuliert bereits installiertes curl+docker (Update-Pfad)
+seed_inner_tools() { # simuliert bereits installiertes curl+docker+nginx (Update-Pfad)
     ln -sf "$MK/mock-curl"   "$INNERBIN/curl"
     ln -sf "$MK/mock-docker" "$INNERBIN/docker"
+    ln -sf "$MK/mock-nginx"  "$INNERBIN/nginx"
 }
 unseed_inner_tools() {
-    rm -f "$INNERBIN/curl" "$INNERBIN/docker"
+    rm -f "$INNERBIN/curl" "$INNERBIN/docker" "$INNERBIN/nginx"
 }
 
 # ══════════════════════════ Mock-Binaries ══════════════════════════════════
@@ -391,6 +392,8 @@ esac
 
 # Health-/HTTP-Checks (2xx/3xx zählen beide als "antwortet")
 code="200"
+# Startseite "/" liefert per nginx einen Redirect auf /docs/ (302)
+if [[ "$url" =~ ^http://[^/]+:[0-9]+/$ ]]; then code="302"; fi
 if [[ -n "${MKROOT:-}" ]]; then
     # Inner-Ebene (Setup-Health-Checks + Verifikation über pct exec)
     if [[ "$url" == *"/v1/health"* ]]; then
@@ -475,15 +478,25 @@ case "$sub" in
             touch "$HS/doco_active"
         elif [[ "${2:-}" == "docker" ]]; then
             touch "$HS/docker_active"
+        elif [[ "${2:-}" == "nginx" ]]; then
+            touch "$HS/nginx_active"
         fi
         exit 0 ;;
+    restart)
+        if [[ "${2:-}" == "nginx" ]]; then touch "$HS/nginx_active"; fi
+        exit 0 ;;
     stop)
-        if [[ "${2:-}" == "doco-cd" ]]; then rm -f "$HS/doco_active"; else rm -f "$HS/docker_active"; fi
+        case "${2:-}" in
+            doco-cd) rm -f "$HS/doco_active" ;;
+            nginx)   rm -f "$HS/nginx_active" ;;
+            *)       rm -f "$HS/docker_active" ;;
+        esac
         exit 0 ;;
     is-active)
         svc="${3:-${2:-}}"
         if [[ "$svc" == "doco-cd" && -f "$HS/doco_active" ]]; then exit 0; fi
         if [[ "$svc" == "docker" && -f "$HS/docker_active" ]]; then exit 0; fi
+        if [[ "$svc" == "nginx" && -f "$HS/nginx_active" ]]; then exit 0; fi
         exit 3 ;;
     status) echo "mock: ${2:-} active-ish"; exit 0 ;;
     *) exit 0 ;;
@@ -552,9 +565,26 @@ if [[ "${1:-}" == "install" ]]; then
         if [[ "$a" == docker* && ! -e "$INNERBIN_DIR/docker" ]]; then
             ln -sf "$MK/mock-docker" "$INNERBIN_DIR/docker"
         fi
+        if [[ "$a" == "nginx" && ! -e "$INNERBIN_DIR/nginx" ]]; then
+            ln -sf "$MK/mock-nginx" "$INNERBIN_DIR/nginx"
+        fi
     done
 fi
 exit 0
+EOF
+
+cat > "$MK/mock-nginx" <<'EOF'
+#!/usr/bin/env bash
+set -u
+HS="${HARNESS_STATE:?}"
+MK="$(dirname "$HS")"
+echo "nginx $*" >> "$HS/calls.log"
+case "${1:-}" in
+    -t)
+        [[ -f "$MK/etc/nginx/sites-available/doco-cd" ]] || exit 1
+        exit 0 ;;
+    *) exit 0 ;;
+esac
 EOF
 
 chmod +x "$MK"/mock-* "$MK"/bin-host/* "$MK"/bin-inner/* 2>/dev/null || true
@@ -649,6 +679,7 @@ COMPOSE_PATH="$MK/opt/doco-cd/docker-compose.yaml"
 POLL_PATH="$MK/opt/doco-cd/poll-config.yaml"
 DATA_DIR="$MK/opt/doco-cd/data"
 UNIT_PATH="$MK/etc/systemd/system/doco-cd.service"
+NGINX_CONF="$MK/etc/nginx/sites-available/doco-cd"
 
 echo "════════════════════════════════════════════════════════════"
 echo " 🚀 DockerComposeDeploymentServer Harness – $(date +%H:%M:%S)"
@@ -684,6 +715,16 @@ t "--port == --metrics-port → die()"
 reset_state
 ec=$(run_installer --port 8080 --metrics-port 8080); assert_exit 1 "$ec"
 assert_out "dürfen nicht identisch sein"
+
+t "--port 18080 (intern reserviert) → die()"
+reset_state
+ec=$(run_installer --port 18080); assert_exit 1 "$ec"
+assert_out "Port 18080 ist für den internen doco-cd-Proxy reserviert"
+
+t "--metrics-port 18080 (intern reserviert) → die()"
+reset_state
+ec=$(run_installer --metrics-port 18080); assert_exit 1 "$ec"
+assert_out "Port 18080 ist für den internen doco-cd-Proxy reserviert"
 
 t "--version ungültig (Sonderzeichen/Spaces) → die()"
 reset_state
@@ -743,13 +784,16 @@ assert_out "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): 0
 assert_out "Ziel-Image: ghcr.io/kimdre/doco-cd:0.143.0"
 assert_out "Service doco-cd läuft (systemctl is-active)"
 assert_out "Compose-Service läuft (doco-cd)"
+assert_out "nginx lauscht auf Port 8080 (Startseite → /docs/, Proxy → 127.0.0.1:18080)"
 assert_out "Health antwortet (HTTP 200 auf Port 8080 /v1/health)"
+assert_out "Startseite leitet auf /docs/ weiter (HTTP 302)"
+assert_out "Startseite leitet weiter (HTTP 302 → /docs/)"
 assert_out "REST-API-Key funktioniert (GET /v1/api/projects → HTTP 200)"
 assert_out "Swagger-UI antwortet (HTTP 200 auf /docs/)"
 assert_out "Metriken antworten (HTTP 200 auf Port 9120 /metrics)"
 assert_out "Vom Host erreichbar: http://$CT_IP:8080/v1/health (HTTP 200)"
 assert_out "🚀  doco-cd ist bereit!"
-assert_out "http://$CT_IP:8080"
+assert_out "http://$CT_IP:8080  → 302 /docs/ (Swagger-UI)"
 assert_out "http://$CT_IP:8080/docs/"
 assert_out "http://$CT_IP:9120/metrics"
 assert_out "Status:    bash -c"
@@ -786,8 +830,19 @@ assert_fcontains "$COMPOSE_PATH" "API_KEYS: |"
 # shellcheck disable=SC2016  # Absicht: Literal – ${API_KEY} darf hier NICHT expandieren
 assert_fcontains "$COMPOSE_PATH" '- key: ${API_KEY}'
 assert_fcontains "$COMPOSE_PATH" "role: full"
-assert_fcontains "$COMPOSE_PATH" '"8080:80"'
+assert_fcontains "$COMPOSE_PATH" '"127.0.0.1:18080:80"'
 assert_fcontains "$COMPOSE_PATH" '"9120:9120"'
+assert_no_fcontains "$COMPOSE_PATH" '"8080:80"'
+assert_file "$NGINX_CONF"
+assert_fcontains "$NGINX_CONF" "listen 8080;"
+assert_fcontains "$NGINX_CONF" "return 302 /docs/;"
+assert_fcontains "$NGINX_CONF" "proxy_pass http://127.0.0.1:18080;"
+assert_fcontains "$NGINX_CONF" "client_max_body_size 1m;"
+assert_fcontains "$NGINX_CONF" 'proxy_set_header Host $host;'
+assert_fcontains "$NGINX_CONF" 'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;'
+assert_fcontains "$NGINX_CONF" "proxy_buffering off;"
+assert_calls 1 "nginx -t"
+assert_fcontains "$HS/enabled_units" "nginx"
 assert_fcontains "$COMPOSE_PATH" "/var/run/docker.sock:/var/run/docker.sock"
 assert_fcontains "$COMPOSE_PATH" "./data:/data"
 assert_fcontains "$COMPOSE_PATH" "cap_drop:
@@ -826,12 +881,16 @@ assert_out "Neueste verfügbare doco-cd-Version (GitHub-Release + ghcr-Image): 0
 assert_no_out "hat (noch) kein ghcr-Image"
 assert_fcontains "$COMPOSE_PATH" "image: ghcr.io/kimdre/doco-cd:0.144.0"
 
-t "Install --port 4545 --metrics-port 9200"
+t "Install --port 4545 --metrics-port 9200 (nginx lauscht auf 4545, doco-cd intern 18080)"
 reset_state
 ec=$(run_installer --port 4545 --metrics-port 9200); assert_exit 0 "$ec"
-assert_fcontains "$COMPOSE_PATH" '"4545:80"'
+assert_fcontains "$NGINX_CONF" "listen 4545;"
+assert_fcontains "$COMPOSE_PATH" '"127.0.0.1:18080:80"'
 assert_fcontains "$COMPOSE_PATH" '"9200:9120"'
-assert_out "http://$CT_IP:4545"
+assert_no_fcontains "$COMPOSE_PATH" "4545"
+assert_out "nginx lauscht auf Port 4545 (Startseite → /docs/, Proxy → 127.0.0.1:18080)"
+assert_out "http://$CT_IP:4545  → 302 /docs/ (Swagger-UI)"
+assert_out "http://$CT_IP:4545/docs/"
 assert_out "http://$CT_IP:9200/metrics"
 
 t "Install --version v0.143.0 (führendes v wird abgeschnitten)"
@@ -1178,6 +1237,7 @@ assert_out "Stack:     doco-cd running"
 assert_out "Image:     ghcr.io/kimdre/doco-cd:0.142.0"
 assert_out "API-Key:   gesetzt"
 assert_out "Webhook:   Secret gesetzt"
+assert_out "Startseite: http://$CT_IP:8080/ → Redirect /docs/ (HTTP 302)"
 assert_out "Health:    http://$CT_IP:8080/v1/health  (HTTP 200)"
 assert_out "Swagger:   http://$CT_IP:8080/docs/  (HTTP 200)"
 

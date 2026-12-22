@@ -37,7 +37,7 @@
 set -Eeuo pipefail
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.2"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
+INSTALLER_VERSION="1.0.3"   # wird in --status/-Logs ausgegeben – hilft bei Fehlersuche
 APP_NAME="doco-cd"
 UPSTREAM_OWNER="kimdre"
 UPSTREAM_REPO="doco-cd"
@@ -61,7 +61,7 @@ CT_GATEWAY=""               # nur bei statischer IP nötig, z. B. 192.168.1.1
 CT_PASSWORD=""              # leer = automatisch generieren
 CT_SSHKEY=""                # Pfad ODER URL zu einer Public-Key-Datei (optional)
 SSH_KEY_FILE=""             # aufgelöste Key-Datei für pct create
-HTTP_PORT=8080              # HTTP/API/Webhooks/Health/Swagger (→ Container 80)
+HTTP_PORT=8080              # nginx-Einstieg (→ Startseite/Redirect /docs/ + Proxy → 127.0.0.1:18080; 18080 intern reserviert)
 METRICS_PORT=9120           # Prometheus-Metriken (→ Container 9120)
 REPO_URL=""                 # optionales Deployment-Repo für Polling (--repo-url)
 REPO_BRANCH="main"          # Branch/Ref für Polling
@@ -489,6 +489,12 @@ parse_args() {
     if [[ "$METRICS_PORT" == "$HTTP_PORT" ]]; then
         die "HTTP-Port und Metriken-Port dürfen nicht identisch sein ($HTTP_PORT).\n  doco-cd braucht zwei getrennte Ports: HTTP/API (8080) + Metriken (9120)."
     fi
+    if [[ "$HTTP_PORT" == "18080" ]]; then
+        die "Port 18080 ist für den internen doco-cd-Proxy reserviert – bitte anderen --port wählen (z. B. 8080)."
+    fi
+    if [[ "$METRICS_PORT" == "18080" ]]; then
+        die "Port 18080 ist für den internen doco-cd-Proxy reserviert – bitte anderen --metrics-port wählen (z. B. 9120)."
+    fi
     # Image-Pin: Docker-Tag OHNE führendes v (z. B. 0.144.0) – nur sichere Zeichen,
     # er landet direkt im Image-Reference in der Compose-Datei.
     if [[ -n "$DOCO_CD_VERSION" ]]; then
@@ -549,7 +555,8 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
   --gateway GW       Gateway für statische IP
   --password PW      Root-Passwort (Default: automatisch generiert)
   --sshkey PFAD      Public-Key-Datei oder URL – ssh-key-Login als root im CT
-  --port PORT        HTTP/API/Webhook/Swagger-Port (Default: 8080 → Container 80)
+  --port PORT        Einstiegs-Port für nginx/Web/Swagger/API (Default: 8080;
+                     18080 ist für den internen doco-cd-Proxy reserviert)
   --metrics-port P   Prometheus-Metriken-Port (Default: 9120 → Container 9120)
   --repo-url URL     Deployment-Repo für Polling (https://, ssh:// oder git@host:repo.git).
                      Schreibt /opt/doco-cd/poll-config.yaml (Override bei --update).
@@ -608,6 +615,7 @@ POLL_INTERVAL="${POLL_INTERVAL:-180}"
 GIT_ACCESS_TOKEN="${GIT_ACCESS_TOKEN:-}"
 GIT_AUTH_DOMAINS="${GIT_AUTH_DOMAINS:-}"
 HOST_DNS="${HOST_DNS:-1.1.1.1}"
+BACKEND_PORT="18080"   # doco-cd lauscht nur auf 127.0.0.1:18080 (davor nginx auf HTTP_PORT)
 
 echo ">>> curl sicherstellen (nacktes Debian-Template hat KEIN curl) ..."
 if ! command -v curl >/dev/null 2>&1; then
@@ -690,7 +698,7 @@ services:
         - key: \${API_KEY}
           role: full${POLL_ENV}
     ports:
-      - "${HTTP_PORT}:80"
+      - "127.0.0.1:${BACKEND_PORT}:80"
       - "${METRICS_PORT}:9120"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -801,6 +809,46 @@ docker compose up -d
 echo ">>> systemd-Service starten (übernimmt den laufenden Stack) ..."
 systemctl start doco-cd
 
+echo ">>> nginx als Startseiten-/API-Proxy einrichten (0.0.0.0:${HTTP_PORT} → 127.0.0.1:${BACKEND_PORT}) ..."
+# doco-cd hat KEIN Dashboard unter / (404). nginx liefert / → 302 /docs/
+# (Swagger-UI) und reicht API/Webhook/MCP/Health an den nur auf Loopback
+# gebundenen doco-cd-Container durch.
+if ! command -v nginx >/dev/null 2>&1; then
+    apt-get update -qq
+    apt-get install -y -qq nginx >/dev/null
+fi
+mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+rm -f /etc/nginx/sites-enabled/default
+cat > /etc/nginx/sites-available/doco-cd <<NGINXEOF
+server {
+    listen ${HTTP_PORT};
+    listen [::]:${HTTP_PORT};
+    server_name _;
+    client_max_body_size 1m;
+
+    # doco-cd hat kein Dashboard unter / – die Swagger-UI ist die Web-Oberfläche
+    location = / {
+        return 302 /docs/;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:${BACKEND_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}
+NGINXEOF
+ln -sf /etc/nginx/sites-available/doco-cd /etc/nginx/sites-enabled/doco-cd
+nginx -t || die "nginx-Konfiguration ungültig (nginx -t)"
+systemctl enable nginx >/dev/null 2>&1 || true
+systemctl restart nginx
+ok "nginx lauscht auf Port ${HTTP_PORT} (Startseite → /docs/, Proxy → 127.0.0.1:${BACKEND_PORT})"
+
 echo ">>> Warte auf Health-Endpoint (http://127.0.0.1:${HTTP_PORT}/v1/health) ..."
 HEALTH_OK=""
 code="000"
@@ -817,6 +865,16 @@ if [[ -z "$HEALTH_OK" ]]; then
     die "Health-Endpoint antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: cd $APP_DIR && docker compose ps -a && docker compose logs --tail 50 doco-cd"
 fi
 ok "Health antwortet (HTTP 200 auf /v1/health)"
+
+echo ">>> Prüfe Startseiten-Redirect und Swagger-UI ..."
+rcode="000"
+rcode=$(curl -s -o /dev/null --max-time 3 -w '%{http_code}' \
+        "http://127.0.0.1:${HTTP_PORT}/" || true)
+if [[ "$rcode" =~ ^(301|302|303|307|308)$ ]]; then
+    ok "Startseite leitet auf /docs/ weiter (HTTP ${rcode})"
+else
+    die "Startseite antwortet nicht mit Redirect auf /docs/ (HTTP ${rcode:-keiner}) – nginx-Proxy prüfen.\n  Debug: nginx -t && systemctl status nginx"
+fi
 
 echo ">>> Prüfe Swagger-UI (/docs/) und Metriken (Port ${METRICS_PORT}) ..."
 dcode="000"
@@ -908,6 +966,16 @@ verify_installation() {
         sleep 2
     done
 
+    # nginx-Startseite: / muss auf die Swagger-UI weiterleiten (doco-cd hat kein Dashboard)
+    local rcode=""
+    rcode=$(pct exec "$ct_id" -- curl -s -o /dev/null --max-time 3 -w '%{http_code}' \
+            "http://127.0.0.1:${HTTP_PORT}/" || true)
+    if [[ "$rcode" =~ ^(301|302|303|307|308)$ ]]; then
+        ok "Startseite leitet weiter (HTTP ${rcode} → /docs/)"
+    else
+        die "Startseite liefert keinen Redirect auf /docs/ (HTTP ${rcode:-unbekannt}).\n  Debug: pct exec $ct_id -- nginx -t && pct exec $ct_id -- systemctl status nginx"
+    fi
+
     # REST-API-Key: gleicher Header wie MCP; 200 beweist, dass API_KEYS korrekt
     # aus .env in die Compose-Interpolation gelangt ist.
     code=$(pct exec "$ct_id" -- env APP_DIR="$APP_DIR" HTTP_PORT="$HTTP_PORT" bash -c '
@@ -973,7 +1041,7 @@ print_summary() {
 
     echo ""
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
-    echo -e "  ${GREEN}  🌐 HTTP/API:       http://${ct_ip}:${HTTP_PORT}${NC}"
+    echo -e "  ${GREEN}  🌐 Startseite:     http://${ct_ip}:${HTTP_PORT}  → 302 /docs/ (Swagger-UI)${NC}"
     echo -e "  ${GREEN}  📖 Swagger-UI:     http://${ct_ip}:${HTTP_PORT}/docs/${NC}"
     echo -e "  ${GREEN}  🔗 Webhook:        http://${ct_ip}:${HTTP_PORT}/v1/webhook${NC}"
     echo -e "  ${GREEN}  🤖 MCP:            http://${ct_ip}:${HTTP_PORT}/mcp${NC}"
@@ -1009,6 +1077,7 @@ print_summary() {
     echo "  Deinstall: ${ONE_LINER} --uninstall"
     echo "  Stack-Logs: pct exec ${CT_ID} -- docker compose --project-directory ${APP_DIR} logs -f"
     echo ""
+    warn "doco-cd hat kein eigenes Dashboard: / leitet per nginx auf die Swagger-UI /docs/ weiter; Webhook (/v1/webhook) und MCP (/mcp) sind POST-Endpunkte, die API braucht den x-api-key-Header."
     warn "doco-cd steuert den Docker-Daemon IM CT (Docker-Socket gemountet) – nur vertrauenswürdige Deployment-Repos pollen lassen."
     warn "API-Key/Webhook-Secret stehen in ${APP_DIR}/.env (chmod 600); Swagger-UI und API sind im LAN erreichbar – Firewall/Reverse-Proxy beachten."
     warn "Daten (Git-Mirrors/Artefakte) liegen in ${APP_DIR}/data – ein --update erhält sie, pct destroy löscht sie."
@@ -1261,9 +1330,15 @@ do_status() {
         warn "Webhook:   Secret fehlt in ${APP_DIR}/.env"
     fi
 
-    local ip code="" dcode=""
+    local ip code="" dcode="" rcode=""
     ip=$(get_ct_ip "$ct_id")
     if [[ -n "$ip" ]]; then
+        rcode=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${HTTP_PORT}/" || true)
+        if [[ "$rcode" =~ ^(301|302|303|307|308)$ ]]; then
+            ok "Startseite: http://${ip}:${HTTP_PORT}/ → Redirect /docs/ (HTTP ${rcode})"
+        else
+            warn "Startseite: HTTP-Code ${rcode:-unbekannt} von http://${ip}:${HTTP_PORT}/"
+        fi
         code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${ip}:${HTTP_PORT}/v1/health" || true)
         if [[ "$code" == "200" ]]; then
             ok "Health:    http://${ip}:${HTTP_PORT}/v1/health  (HTTP ${code})"
