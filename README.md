@@ -232,35 +232,39 @@ Installer: MIT (siehe [LICENSE](LICENSE)). doco-cd selbst ist Apache-2.0 durch
 
 ## Live-Test auf Proxmox VE
 
-**Real auf Proxmox VE 9.1.1 getestet (2026-12-21, ProxSmartHome `10.120.1.11`, GUI `https://10.120.1.11:8006/`):**
+**Real auf Proxmox VE 9.1.1 getestet (2026-12-22, ProxSmartHome `10.120.1.11`, GUI `https://10.120.1.11:8006/`):**
 
-- Installer-Stand: **v1.0.2**, Commit `aad11e4`, Script-SHA256
-  `1bf0514e84952eb794dc9aaebd21260d9f270b3b6c590e2dcef0dbd281413202` – über den
-  **veröffentlichten One-Liner** geladen:
-  `bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)" -- --non-interactive`
-  → **Exit 0**
-- Frischer CT **201** `doco-cd`, unprivileged, `onboot: 1`, `features: nesting=1,keyctl=1`,
-  `rootfs: local-lvm:6G` (Auto-Storage-Fallback mit Warnung, weil `local` nur ~3,2 GB frei
-  hatte), IP **`10.120.1.194`**
-- Image: doco-cd **`0.143.0`** (Verfügbarkeitsprüfung übersprang `0.144.0`, da noch kein
-  ghcr-Image existierte)
-- `systemctl is-active doco-cd` = `active`; Compose `doco-cd running healthy`
-- HTTP vom Host: `GET /v1/health` = `200`, `GET /docs/` = `200`,
-  `GET :9120/metrics` = `200`, `GET /v1/api/projects` mit `x-api-key` = `200`
-- **Reboot-Test** (`pct reboot 201`): Service wieder `active` nach ~4 s, IP unverändert
-  `10.120.1.194`, alle Endpoints wieder `200`, `onboot: 1`
+- Installer-Stand: **v1.0.3**, Commit `96c70f0`, Script-SHA256
+  `c337fe8846e447589abce5d615d6405aaef9c24c712320b47cdb173677092667` – über den
+  **veröffentlichten One-Liner** geladen
+  (`bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/DockerComposeDeploymentServer/main/install/doco-cd.sh)" -- --non-interactive --id 215`):
+  Inner-Setup bis „Setup abgeschlossen“ grün, anschließender `--update`-Lauf über
+  denselben veröffentlichten One-Liner → **Exit 0** inkl. kompletter Verifikation
+- Frischer CT **215** `doco-cd`, unprivileged, `onboot: 1`, `features: nesting=1,keyctl=1`,
+  `rootfs: local:6G` (Auto-Storage-Wahl bei 24,4 GB freiem `local`), IP **`10.120.1.241`**
+- **nginx-Startseite:** `GET http://10.120.1.241:8080/` → **302** auf `/docs/`;
+  Chromium (Playwright) folgt dem Redirect und lädt die **Swagger-UI** (Titel
+  „Doco-CD REST API - Swagger UI“, 0 Konsolenfehler); `GET /docs/` = `200`
+- doco-cd **`0.143.0`** (Verfügbarkeitsprüfung übersprang `0.144.0`, da noch kein
+  ghcr-Image existierte); `systemctl is-active doco-cd` = `active`, `nginx` = `active`,
+  Compose `doco-cd running healthy`; Ports: nginx `0.0.0.0:8080`, doco-cd nur
+  `127.0.0.1:18080`, Metriken `0.0.0.0:9120`
+- HTTP vom Host: `GET /v1/health` = `200`, `GET :9120/metrics` = `200`,
+  `GET /v1/api/projects` mit `x-api-key` = `200`, `POST /mcp` (mit `x-api-key`) = `200`
+- **Reboot-Test** (`pct reboot 215`): doco-cd + nginx wieder `active` nach ~4 s,
+  IP unverändert `10.120.1.241`, Startseite `302 → /docs/`, Health/API/Metriken `200`,
+  `onboot: 1`
 - **Update-Test** (derselbe veröffentlichte One-Liner mit `-- --update`): Exit 0,
-  `.env`-SHA256 vorher = nachher `6e8c10b0…`, Daten-Marker in `/opt/doco-cd/data`
-  SHA256 unverändert `60d8b5ad…`, Service + alle Endpoints grün
-- **Polling-Pfad** (`--update --repo-url https://github.com/HatchetMan111/DockerComposeDeploymentServer.git`):
-  `poll-config.yaml` geschrieben und gemountet; doco-cd-Log
-  `poll configuration found, scheduling polling jobs`, Clone erfolgreich; danach für
-  den sauberen Endzustand wieder entfernt
-- **Funktionsnachweis Deployment** (auf demselben Host mit demselben Installer, Test-CT
-  vor dem frischen Lauf): lokales Git-Repo per Polling → doco-cd deployte
-  `demo-whoami-1` (`:18080`), Log `job completed successfully`; `curl http://<CT-IP>:18080`
-  lieferte die whoami-Antwort
-- `--status` über den veröffentlichten One-Liner: Service/Stack/Image/API-Key/Health/Swagger grün
+  `.env`-SHA256 vorher = nachher `eb13b858…`, Daten-Marker in `/opt/doco-cd/data`
+  SHA256 unverändert `60d8b5ad…`, Startseite/Health/API/Swagger/Metriken grün
+- **Polling-Pfad** (v1.0.2-Lauf auf ProxSmartHome): `--update --repo-url …` schrieb
+  `poll-config.yaml`, mountete sie in den Container; doco-cd-Log
+  `poll configuration found, scheduling polling jobs`, Clone erfolgreich
+- **Funktionsnachweis Deployment** (v1.0.2-Lauf auf demselben Host): lokales Git-Repo
+  per Polling → doco-cd deployte `demo-whoami-1` (`:18080`), Log
+  `job completed successfully`; `curl http://<CT-IP>:18080` lieferte die whoami-Antwort
+- `--status` über den veröffentlichten One-Liner: Startseite/Service/Stack/Image/API-Key/
+  Health/Swagger grün
 - Hinweis: `v0.143.0` meldet im Log `new application version available`, weil GitHub
   `v0.144.0` schon veröffentlicht hat, das ghcr-Image aber noch fehlt – sobald es
   erscheint, zieht `--update` automatisch nach.
